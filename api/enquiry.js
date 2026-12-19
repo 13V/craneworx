@@ -1,12 +1,15 @@
-// Craneworx enquiry endpoint. Both website forms post JSON here, and each
-// enquiry is emailed to the yard through Resend.
+// Craneworx enquiry endpoint. Both website forms post JSON here. Each enquiry
+// lands in the Craneworx Yard CRM (Enquiries screen) and is emailed to the yard
+// through Resend. Either one is enough for the visitor to see "sent".
 //
 // Vercel → craneworx → Settings → Environment Variables (never in this repo):
 //   RESEND_API_KEY   Resend API key (sending access is enough)
 //   LEAD_EMAIL_FROM  verified sender, e.g. "Craneworx website <enquiries@your-domain>"
 //   LEAD_EMAIL_TO    where enquiries go, comma-separated
 //   LEAD_EMAIL_CC    optional copy, comma-separated
-// The visitor only sees "sent" when Resend accepted the email.
+//   CRM_ENQUIRY_URL     the CRM's intake address
+//   CRM_ENQUIRY_SECRET  shared secret the CRM checks
+// The visitor only sees "sent" when the CRM or Resend accepted the enquiry.
 
 "use strict";
 
@@ -51,7 +54,9 @@ module.exports = async (req, res) => {
   if (lead.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(lead.email)) lead.email = "";
 
   const key = process.env.RESEND_API_KEY, from = process.env.LEAD_EMAIL_FROM, to = list(process.env.LEAD_EMAIL_TO);
-  if (!key || !from || !to.length) return send(res, 503, { ok: false, error: "not_configured" });
+  const crmUrl = process.env.CRM_ENQUIRY_URL, crmSecret = process.env.CRM_ENQUIRY_SECRET;
+  const mail = !!(key && from && to.length), crm = !!(crmUrl && crmSecret);
+  if (!mail && !crm) return send(res, 503, { ok: false, error: "not_configured" });
 
   const rows = [["Name", lead.name], ["Phone", lead.phone], ["Email", lead.email], ["Service", lead.service], ["Lift", lead.lift],
     ["Rough weight", lead.weight], ["Going to", lead.where], ["Access", lead.access], ["Notes", lead.message], ["Sent from", lead.page]].filter(r => r[1]);
@@ -59,18 +64,23 @@ module.exports = async (req, res) => {
   const html = `<div style="font:15px/1.5 Arial,sans-serif;color:#111"><p style="margin:0 0 12px"><b>New website enquiry</b></p><table style="border-collapse:collapse">${rows.map(([k, v]) => `<tr><td style="padding:4px 14px 4px 0;color:#666;vertical-align:top">${esc(k)}</td><td style="padding:4px 0;white-space:pre-line">${esc(v)}</td></tr>`).join("")}</table><p style="margin:16px 0 0"><a href="tel:${esc(lead.phone.replace(/[^\d+]/g, ""))}">Call ${esc(lead.name)} back</a></p></div>`;
   const subject = `Website enquiry: ${lead.lift || lead.service || "crane hire"}, ${lead.name}`;
 
-  try {
-    const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), 8000);
-    const r = await fetch("https://api.resend.com/emails", {
-      method: "POST", signal: ctrl.signal,
-      headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ from, to, cc: list(process.env.LEAD_EMAIL_CC), reply_to: lead.email || undefined, subject, text, html })
-    });
-    clearTimeout(timer);
-    if (!r.ok) { console.error("resend", r.status, (await r.text()).slice(0, 300)); return send(res, 502, { ok: false, error: "send" }); }
-    return send(res, 200, { ok: true });
-  } catch (e) {
-    console.error("resend", e.message);
-    return send(res, 502, { ok: false, error: "send" });
-  }
+  const jobs = [];
+  if (crm) jobs.push(post(crmUrl, { "x-crm-secret": crmSecret }, { action: "enquiry", ...lead }, "crm"));
+  if (mail) jobs.push(post("https://api.resend.com/emails", { Authorization: `Bearer ${key}` },
+    { from, to, cc: list(process.env.LEAD_EMAIL_CC), reply_to: lead.email || undefined, subject, text, html }, "resend"));
+  const done = await Promise.all(jobs);
+  return done.some(Boolean) ? send(res, 200, { ok: true }) : send(res, 502, { ok: false, error: "send" });
 };
+
+// POST JSON with an 8 second limit. True only when the other end accepted it.
+async function post(url, headers, body, label) {
+  const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    const r = await fetch(url, { method: "POST", signal: ctrl.signal, headers: { ...headers, "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const out = await r.text();
+    if (!r.ok || /"ok":\s*false/.test(out)) { console.error(label, r.status, out.slice(0, 300)); return false; }
+    return true;
+  } catch (e) {
+    console.error(label, e.message); return false;
+  } finally { clearTimeout(timer); }
+}
